@@ -1,0 +1,51 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>五分钟群聊通读</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fff;color:#20352b;font:16px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:43rem;margin:auto;padding:1rem;overflow-wrap:anywhere}header p,small{color:#53675b;font-size:.84rem}h1{font-size:1.25rem;margin:0}header p{margin:.25rem 0}article{margin-top:1.75rem;padding-top:1rem;border-top:1px solid #d6dfd8}h2{font-size:1.12rem;line-height:1.45;margin:0}p{margin:.55rem 0;white-space:pre-wrap}summary{color:#345b48;cursor:pointer;padding:.4rem .1rem;width:fit-content}summary:focus-visible{outline:2px solid #426d59}details[open]{background:#f0f4f1;border:1px solid #bccbc2;border-left:3px solid #719383;border-radius:.55rem;overflow:hidden;margin-bottom:1.75rem}details[open] summary{width:100%;padding:.45rem .85rem;background:#e4ede7;border-bottom:1px solid #cbd8cf}details section{padding:.6rem 0;margin:0 .8rem}details section+section{border-top:1px solid #d6dfd8}details p{font-size:.94rem;color:#33473d}small{display:block}
+</style>
+<main id="page" aria-live="polite"></main>
+<script>
+const page = document.getElementById('page');
+function element(parent, tag, text) {
+  const child = document.createElement(tag);
+  if (text) child.textContent = text;
+  parent.appendChild(child);
+  return child;
+}
+function render(output, metadata) {
+  if (!output || !Array.isArray(output.topics)) return;
+  const sources = metadata?.sources || {};
+  page.replaceChildren();
+  const header = element(page,'header');
+  element(header,'h1',output.group);
+  element(header,'p',output.first.slice(5,16).replace('T',' ')+' 至 '+output.last.slice(5,16).replace('T',' ')+' · '+output.count+' 条来源');
+  for (const topic of output.topics) {
+    const article = element(page,'article');
+    element(article,'h2',topic.title);
+    element(article,'p',topic.body);
+    const available = topic.references.filter(ref => sources[ref]);
+    if (!available.length) continue;
+    const details = element(article,'details');
+    element(details,'summary','原消息');
+    for (const ref of new Set(available)) {
+      const m = sources[ref], item = element(details,'section');
+      element(item,'small',m.sender+' · '+m.time.slice(5,16).replace('T',' '));
+      element(item,'p',[m.text || '['+m.type+']',m.voice_transcript].filter(Boolean).join('\n'));
+    }
+  }
+}
+function send(value) { window.parent.postMessage({jsonrpc:'2.0',...value},'*'); }
+window.addEventListener('message',event => {
+  if (event.source!==window.parent || event.data?.jsonrpc!=='2.0') return;
+  const m=event.data;
+  if(m.id===1 && m.result) send({method:'ui/notifications/initialized',params:{}});
+  if(m.method==='ui/notifications/tool-result') render(m.params?.structuredContent,m.params?._meta);
+});
+window.addEventListener('openai:set_globals',event=>{
+  const g=event.detail?.globals;
+  if(g?.toolOutput) render(g.toolOutput,g.toolResponseMetadata || window.openai?.toolResponseMetadata);
+});
+if(window.openai?.toolOutput) render(window.openai.toolOutput,window.openai.toolResponseMetadata);
+send({id:1,method:'ui/initialize',params:{appInfo:{name:'wechat-catchup-reading',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'}});
+if(window.ResizeObserver) new ResizeObserver(()=>send({method:'ui/notifications/size-changed',params:{height:page.offsetHeight}})).observe(page);
+</script></html>

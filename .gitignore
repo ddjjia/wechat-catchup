@@ -1,0 +1,18 @@
+# Local configuration, credentials, and private chat state
+/data/
+/config.json
+/config.json.lock
+/.env
+.env.*
+*.token
+*.key
+*.pem
+*.sqlite*
+*.db
+*.db-*
+*.log
+/work/
+/tunnel-client/
+__pycache__/
+*.py[cod]
+.DS_Store

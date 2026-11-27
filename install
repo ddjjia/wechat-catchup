@@ -1,0 +1,87 @@
+#!/usr/bin/python3
+"""Prepare a private local config, credentials and portable LaunchAgent definitions."""
+import argparse
+import getpass
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / "data"
+
+
+def private_write(path, contents):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(contents)
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            tmp.unlink()
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def secret(prompt):
+    if not sys.stdin.isatty():
+        raise SystemExit("请在交互式终端输入凭据。")
+    value = getpass.getpass(prompt).strip()
+    if not value:
+        raise SystemExit("未输入凭据。")
+    return value
+
+
+def write_agent(directory, name, script, **options):
+    label = "local.wechat-catchup." + name
+    config = dict(Label=label, ProgramArguments=[sys.executable, "-B", str(ROOT / script)],
+                  RunAtLoad=True, WorkingDirectory=str(ROOT), **options,
+                  StandardOutPath=str(DATA / (name + ".log")),
+                  StandardErrorPath=str(DATA / (name + "-error.log")))
+    private_write(directory / (label + ".plist"), plistlib.dumps(config))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--token", action="store_true", help="用隐藏输入保存 TraceMemo Reader 的 API Token")
+    parser.add_argument("--tunnel", action="store_true", help="配置你自己的 tunnel-client、隧道及运行密钥")
+    args = parser.parse_args()
+    os.umask(0o077)
+    DATA.mkdir(exist_ok=True, mode=0o700)
+    from bridge import config_lock, settings, write_settings
+    with config_lock(exclusive=True):
+        if not (ROOT / "config.json").exists():
+            write_settings(settings())
+    if args.token:
+        private_write(DATA / "tracememo.token", secret("TraceMemo Reader API Token: ").encode())
+    if args.tunnel:
+        default = shutil.which("tunnel-client")
+        candidate = input("tunnel-client 可执行文件绝对路径" + (f" [{default}]" if default else "") + ": ").strip() or default
+        if not candidate:
+            raise SystemExit("请先下载 tunnel-client。")
+        binary = Path(candidate).expanduser().resolve()
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise SystemExit("找不到可执行的 tunnel-client。")
+        tunnel = input("OpenAI Platform tunnel_id: ").strip()
+        if not tunnel.startswith("tunnel_") or not tunnel[7:].isalnum():
+            raise SystemExit("无效的 tunnel_id。")
+        info = dict(client=str(binary), tunnel_id=tunnel, runtime_key=secret("隧道运行 API key: "))
+        private_write(DATA / "tunnel.json", json.dumps(info).encode())
+    agents = DATA / "launchagents"
+    agents.mkdir(exist_ok=True, mode=0o700)
+    write_agent(agents, "sync", "sync_service.py", KeepAlive=True, ThrottleInterval=60,
+                EnvironmentVariables={"PYTHONUNBUFFERED": "1"})
+    write_agent(agents, "tunnel", "connect-tunnel.py", StartInterval=300)
+    print("本机配置已就绪。运行 ./wechat-catchup doctor 检查 Reader，或打开 docs/preview.html 查看示例。")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,38 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>五分钟群聊通读</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fff;color:#20352b;font:16px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}main{max-width:43rem;margin:auto;padding:1rem;overflow-wrap:anywhere}header p,small{color:#53675b;font-size:.84rem}h1{font-size:1.25rem;margin:0}header p{margin:.25rem 0}article{margin-top:1.75rem;padding-top:1rem;border-top:1px solid #d6dfd8}h2{font-size:1.12rem;line-height:1.45;margin:0}p{margin:.55rem 0;white-space:pre-wrap}summary{color:#345b48;cursor:pointer;padding:.4rem .1rem;width:fit-content}summary:focus-visible{outline:2px solid #426d59}details[open]{background:#f0f4f1;border:1px solid #bccbc2;border-left:3px solid #719383;border-radius:.55rem;overflow:hidden;margin-bottom:1.75rem}details[open] summary{width:100%;padding:.45rem .85rem;background:#e4ede7;border-bottom:1px solid #cbd8cf}details section{padding:.6rem 0;margin:0 .8rem}details section+section{border-top:1px solid #d6dfd8}details p{font-size:.94rem;color:#33473d}small{display:block}
+</style>
+<main id="page" aria-live="polite"></main>
+<script>
+const page = document.getElementById('page');
+function element(parent, tag, text) {
+  const child = document.createElement(tag);
+  if (text) child.textContent = text;
+  parent.appendChild(child);
+  return child;
+}
+function render(output, metadata) {
+  if (!output || !Array.isArray(output.topics)) return;
+  const sources = metadata?.sources || {};
+  page.replaceChildren();
+  const header = element(page,'header');
+  element(header,'h1',output.group);
+  element(header,'p',output.first.slice(5,16).replace('T',' ')+' 至 '+output.last.slice(5,16).replace('T',' ')+' · '+output.count+' 条来源');
+  for (const topic of output.topics) {
+    const article = element(page,'article');
+    element(article,'h2',topic.title);
+    element(article,'p',topic.body);
+    const available = topic.references.filter(ref => sources[ref]);
+    if (!available.length) continue;
+    const details = element(article,'details');
+    element(details,'summary','原消息');
+    for (const ref of new Set(available)) {
+      const m = sources[ref], item = element(details,'section');
+      element(item,'small',m.sender+' · '+m.time.slice(5,16).replace('T',' '));
+      element(item,'p',[m.text || '['+m.type+']',m.voice_transcript].filter(Boolean).join('\n'));
+    }
+  }
+}
+render({"group": "周末徒步群 · 虚构示例", "first": "2026-06-03T08:10:00+08:00", "last": "2026-06-03T08:23:00+08:00", "count": 5, "topics": [{"title": "新手同行，改走河岸线", "body": "两条路线差在距离和爬升。山脊线约 9 公里、爬升约 420 米；河岸线 5 公里，基本是平路。考虑到有人第一次参加，阿禾选了河岸线。周六 9:10 在东门公交站集合，9:20 出发。", "references": ["1", "2", "3"]}, {"title": "补水点上周开放，周六仍待确认", "body": "东门没有饮水点。远山上周在 3 公里处的游客中心见过补水设施；阿禾还没确认周六的开放情况，请大家出发前各自带够水。", "references": ["4", "5"]}]},{"sources": {"1": {"time": "2026-06-03T08:10:00+08:00", "sender": "阿禾", "text": "周六是走山脊线还是河岸线？有朋友第一次来。", "type": "文本"}, "2": {"time": "2026-06-03T08:12:00+08:00", "sender": "小岚", "text": "山脊线 9 公里，爬升大概 420 米。走河岸线是 5 公里，基本平路。", "type": "文本"}, "3": {"time": "2026-06-03T08:15:00+08:00", "sender": "阿禾", "text": "这次就走河岸线吧。9:10 在东门公交站集合，9:20 出发。", "type": "文本"}, "4": {"time": "2026-06-03T08:19:00+08:00", "sender": "远山", "text": "东门没有饮水点，3 公里处的游客中心可以补水。我上周去的时候开着。", "type": "文本"}, "5": {"time": "2026-06-03T08:23:00+08:00", "sender": "阿禾", "text": "周六游客中心开不开我还没问到，出发前各自带够水。", "type": "文本"}}});
+</script></html>

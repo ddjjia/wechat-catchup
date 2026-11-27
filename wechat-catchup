@@ -1,0 +1,234 @@
+#!/usr/bin/python3
+"""Read TraceMemo group history and keep summaries in a local SQLite ledger."""
+
+import argparse
+import datetime as dt
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE = "http://127.0.0.1:6131/api/v1"
+DEFAULT_DB = Path(__file__).resolve().parent / "data" / "summaries.sqlite3"
+WINDOW_SECONDS = 5 * 366 * 86400
+SPLIT_AT = 4000
+
+
+class CatchupError(Exception):
+    pass
+
+
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Reader:
+    def __init__(self):
+        self.token = ""
+        self.http = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), RejectRedirect()
+        )
+
+    def get(self, path, **params):
+        url = BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        headers = {"Authorization": "Bearer " + self.token} if self.token else {}
+        try:
+            with self.http.open(urllib.request.Request(url, headers=headers), timeout=180) as result:
+                response = json.load(result)
+        except urllib.error.HTTPError as error:
+            raise CatchupError(f"TraceMemo {path} 返回 HTTP {error.code}") from None
+        except (OSError, ValueError):
+            raise CatchupError(f"无法读取 TraceMemo {path}") from None
+        if not isinstance(response, dict):
+            raise CatchupError(f"TraceMemo {path} 返回格式异常")
+        return response
+
+    def connect(self):
+        health = self.get("/health")
+        if health.get("skill", {}).get("version") != "1.4.0":
+            raise CatchupError("TraceMemo Reader 版本不匹配，请核对接口契约")
+        if health.get("ready") is not True:
+            raise CatchupError("TraceMemo 本地接口已启动，微信数据库连接尚未就绪")
+        self.token = os.getenv("TRACEMEMO_API_TOKEN") or os.getenv("WECHATEXPLORER_API_TOKEN")
+        if not self.token and sys.stdin.isatty():
+            self.token = getpass.getpass("TraceMemo API Token（本机输入，隐藏）: ").strip()
+        if not self.token:
+            raise CatchupError("请在本机环境设置 TRACEMEMO_API_TOKEN")
+
+    def resolve_group(self, group):
+        entries = self.get("/chatroom", keyword=group).get("chatrooms", [])
+        matches = {
+            item["md5"]: item for item in entries
+            if group in (item.get("m_nsUsrName"), item.get("m_nsNickName"))
+        }
+        if len(matches) != 1:
+            raise CatchupError("请提供唯一的完整群名；有重名时使用群会话 ID")
+        return next(iter(matches.values()))
+
+    def messages(self, group, start, end):
+        for left in range(start, end + 1, WINDOW_SECONDS):
+            yield from self.window(group, left, min(end, left + WINDOW_SECONDS - 1))
+
+    def window(self, group, start, end):
+        result = self.get(
+            "/chatlog", talker=group["md5"],
+            time=dt.datetime.fromtimestamp(start).strftime("%Y-%m-%d") + "~" +
+            dt.datetime.fromtimestamp(end).strftime("%Y-%m-%d")
+        )
+        if result.get("contact", {}).get("md5") != group["md5"]:
+            raise CatchupError("TraceMemo 返回的会话与指定群不符")
+        messages = result.get("messages")
+        if not isinstance(messages, list) or result.get("count") != len(messages):
+            raise CatchupError("TraceMemo 返回的消息数量不一致")
+        if any(type(message.get("createTime")) is not int for message in messages):
+            raise CatchupError("TraceMemo 返回了无效的消息时间")
+        messages = [message for message in messages
+                    if type(message.get("createTime")) is int
+                    and start <= message["createTime"] <= end]
+        if len(messages) >= SPLIT_AT:
+            if start == end:
+                raise CatchupError("单秒消息量超出可核实的接口范围")
+            middle = (start + end) // 2
+            yield from self.window(group, start, middle)
+            yield from self.window(group, middle + 1, end)
+            return
+        prepared = {}
+        for message in messages:
+            timestamp = message.get("createTime")
+            if type(timestamp) is not int or not start <= timestamp <= end:
+                raise CatchupError("TraceMemo 返回的消息时间超出请求范围")
+            key = message_key(message)
+            if key in prepared and prepared[key] != message:
+                raise CatchupError("TraceMemo 返回了无法唯一定位的消息")
+            prepared[key] = message
+        yield from sorted(prepared.items(), key=lambda row: (row[1]["createTime"], row[0]))
+
+
+def message_key(message):
+    server = message.get("serverId")
+    if server and str(server) != "0":
+        return "server:" + str(server)
+    local = message.get("localId")
+    if not local or str(local) == "0":
+        raise CatchupError("TraceMemo 返回了一条缺少稳定标识的消息")
+    fields = [message["createTime"], str(local), message.get("senderId"),
+              message.get("type"), message.get("content")]
+    return "local:" + hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def open_ledger(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db = sqlite3.connect(str(path), timeout=15)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL,
+            mode TEXT NOT NULL, cutoff INTEGER NOT NULL, first INTEGER,
+            last INTEGER, count INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS batches (
+            run INTEGER NOT NULL, number INTEGER NOT NULL, summary TEXT NOT NULL,
+            PRIMARY KEY (run, number)
+        );
+        CREATE TABLE IF NOT EXISTS cursors (
+            room TEXT PRIMARY KEY, timestamp INTEGER, boundary TEXT NOT NULL
+        );
+    """)
+    return db
+
+
+def stamp(value):
+    if value is None:
+        return "无"
+    return dt.datetime.fromtimestamp(value).astimezone().isoformat(timespec="seconds")
+
+
+def show(db, run):
+    row = db.execute(
+        "SELECT name, mode, cutoff, first, last, count FROM runs WHERE id=?", (run,)
+    ).fetchone()
+    if row is None:
+        raise CatchupError("找不到该次纪要")
+    name, mode, cutoff, first, last, count = row
+    print(f"# {name} · {mode}\n\n实际覆盖 {stamp(first)} 至 {stamp(last)}，共 {count} 条。")
+    print(f"\n查询截至 {stamp(cutoff)}。")
+    for number, summary in db.execute(
+        "SELECT number, summary FROM batches WHERE run=? ORDER BY number", (run,)
+    ):
+        print(f"\n## 第 {number} 批\n\n{summary}")
+
+
+def main():
+    from bridge import Store
+    parser = argparse.ArgumentParser(description="同步微信记录，由 ChatGPT 按需生成纪要")
+    parser.add_argument("--state", type=Path, default=DEFAULT_DB)
+    subparsers = parser.add_subparsers(dest="mode")
+    subparsers.required = True
+    subparsers.add_parser("groups").add_argument("keyword", nargs="?", default="")
+    subparsers.add_parser("authorize").add_argument("group_id")
+    subparsers.add_parser("revoke").add_argument("group")
+    subparsers.add_parser("doctor")
+    subparsers.add_parser("mcp")
+    for mode in ("sync", "status", "init", "catchup", "unread"):
+        subparsers.add_parser(mode).add_argument("group")
+    subparsers.add_parser("show").add_argument("run", type=int)
+    args = parser.parse_args()
+    if args.mode == "mcp":
+        from mcp_server import serve
+        serve()
+        return 0
+    if args.mode == "doctor":
+        health = Reader().get("/health")
+        version = (health.get("skill") or {}).get("version")
+        ready = health.get("ready") is True
+        print(json.dumps({"ready":ready, "reader_version":version}, ensure_ascii=False))
+        return 0 if ready and version == "1.4.0" else 2
+    if args.mode == "unread":
+        print("TraceMemo Reader 未提供可验证的微信真实未读边界", file=sys.stderr)
+        return 2
+    store = Store(args.state)
+    try:
+        if args.mode == "show":
+            show(store.db, args.run)
+            return 0
+        if args.mode == "groups":
+            offset = 0
+            while True:
+                page = store.list_groups(keyword=args.keyword, offset=offset)
+                for entry in page["groups"]:
+                    print(json.dumps(entry, ensure_ascii=False))
+                offset = page["next_offset"]
+                if offset is None:
+                    return 0
+        if args.mode == "authorize":
+            result = store.authorize_group(args.group_id)
+        elif args.mode == "revoke":
+            result = store.revoke_group(args.group)
+        elif args.mode in ("init", "catchup"):
+            store.sync(args.group)
+            result = store.prepare_summary(args.group, args.mode)
+            result["next_step"] = "由 ChatGPT 读取批次、撰写并保存全部纪要，再 commit_summary"
+        else:
+            result = getattr(store, args.mode)(args.group)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    finally:
+        store.close()
+    return 0
+
+
+if __name__ == "__main__":
+    from bridge import Error as BridgeError
+    try:
+        sys.exit(main())
+    except (CatchupError, BridgeError, sqlite3.Error) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(2)
